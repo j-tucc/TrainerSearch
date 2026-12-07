@@ -29,10 +29,18 @@ local function GetSearchWords()
 	return words
 end
 
+-- Forever can hand back secret values, which can't be compared or searched. Treat them as unknown.
+local function Readable(value)
+	if value == nil or (issecretvalue and issecretvalue(value)) then
+		return nil
+	end
+	return value
+end
+
 -- Every word must appear in the skill's name, rank text or category, in any order.
 local function ServiceMatches(skillIndex, words)
 	local name, _, _, _, subText, category = GetTrainerServiceInfo(skillIndex)
-	local haystack = strjoin(" ", name or "", subText or "", category or ""):lower()
+	local haystack = strjoin(" ", Readable(name) or "", Readable(subText) or "", Readable(category) or ""):lower()
 	for _, word in ipairs(words) do
 		if not haystack:find(word, 1, true) then
 			return false
@@ -161,7 +169,7 @@ local function UpdateSelection()
 
 	for _, node in dataProvider:EnumerateEntireRange() do
 		local data = node.data
-		if data.skillIndex and select(2, GetTrainerServiceInfo(data.skillIndex)) == "available" then
+		if data.skillIndex and Readable((select(2, GetTrainerServiceInfo(data.skillIndex)))) == "available" then
 			ClassTrainer_SetSelection(data.displayIndex)
 			ScrollToSelection()
 			return
