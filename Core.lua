@@ -1,20 +1,26 @@
 -- TrainerSearch: a search box for Blizzard's trainer window (Blizzard_TrainerUI) on WoW: Forever.
 --
--- The box sits in a strip at the top of the list; the list moves down to make room. Blizzard's
--- ClassTrainerFrame_Update rebuilds the list (a tree data provider) and re-anchors the list on every
--- TRAINER_UPDATE, so a post-hook on it re-applies both the strip and the filter each time.
+-- Typing dims every skill that doesn't match, so the matches stand out. Nothing is hidden, moved or
+-- selected for you, and that's deliberate.
 --
--- Filtering removes non-matching rows from the data provider that Update just built. Blizzard numbers
--- the rows (displayIndex) before the hook runs, so its displayIndex <-> skillIndex maps stay valid for
--- the rows that remain. The rank-up button above the list (displayIndex 0) is never filtered.
+-- On Forever, BuyTrainerService only works from Blizzard's own untainted code (the Train button). If
+-- addon code has written to the trainer's list, its selection or its scroll state, or has made
+-- Blizzard's trainer code run on its behalf (calling ClassTrainerFrame_Update, scrolling the list,
+-- resizing it), the next Train click fails with ADDON_ACTION_FORBIDDEN and nothing is learned.
+-- Version 0.1 filtered the list and broke training exactly that way.
 --
--- Nothing here is protected: trainer purchases are plain API calls (Leatrix Plus and WhatsTraining
--- call BuyTrainerService from addon code too).
+-- So this addon only ever:
+--   * reads trainer data (GetTrainerServiceInfo and the rows' element data),
+--   * sets the alpha of Blizzard's row buttons (no Lua runs when alpha changes),
+--   * places its own search box.
+-- It never calls Blizzard's trainer functions, writes to their tables, or moves or resizes their
+-- frames. Its hooks are hooksecurefunc post-hooks, which leave Blizzard's code untainted. Keep it
+-- that way.
 
-local STRIP_HEIGHT = 24 -- how far the list moves down to make room for the box
-local LIST_TOP = -5     -- Blizzard's own gap between the inset and the list
+local DIM_ALPHA = 0.3 -- rows that don't match the search
+local NO_MATCH_COLOR = { 1, 0.35, 0.35 } -- search text when nothing matches
 
-local box, emptyText
+local box
 
 local function GetSearchWords()
 	local text = box and strtrim(box:GetText() or "") or ""
@@ -49,147 +55,94 @@ local function ServiceMatches(skillIndex, words)
 	return true
 end
 
--- Returns how many skills are left in the list.
-local function FilterList(words)
-	local dataProvider = ClassTrainerFrame.ScrollBox:GetDataProvider()
-	if not dataProvider then
-		return 0
-	end
+-- Blizzard hands rows either a tree node or the node's data table.
+local function DataOf(elementData)
+	return elementData and (elementData.data or elementData)
+end
 
-	local skipInvalidation = true
-	local shown = 0
-	local root = dataProvider:GetRootNode()
-	local topNodes = root:GetNodes()
+local function DimService(button, elementData, words)
+	local data = DataOf(elementData)
+	local matches = not words or not (data and data.skillIndex) or ServiceMatches(data.skillIndex, words)
+	button:SetAlpha(matches and 1 or DIM_ALPHA)
+end
 
-	for i = #topNodes, 1, -1 do
-		local node = topNodes[i]
-		local data = node:GetData()
-
-		if data.categoryInfo then
-			local children = node:GetNodes()
-			for j = #children, 1, -1 do
-				if ServiceMatches(children[j]:GetData().skillIndex, words) then
-					shown = shown + 1
-				else
-					node:Remove(children[j], skipInvalidation)
-				end
-			end
-
-			if node:GetSize() == 0 then
-				root:Remove(node, skipInvalidation)
-			elseif node:IsCollapsed() then
-				-- Matches inside a collapsed category would otherwise look like no matches.
-				node:SetCollapsed(false, false, skipInvalidation)
-			end
-		elseif data.skillIndex then
-			if ServiceMatches(data.skillIndex, words) then
-				shown = shown + 1
-			else
-				root:Remove(node, skipInvalidation)
+-- A category header stays bright if any skill in it matches, even while it's collapsed.
+local function DimCategory(button, node, words)
+	local matches = not words
+	if not matches and node and node.GetNodes then
+		for _, child in ipairs(node:GetNodes()) do
+			local data = DataOf(child)
+			if data and data.skillIndex and ServiceMatches(data.skillIndex, words) then
+				matches = true
+				break
 			end
 		end
 	end
-
-	dataProvider:Invalidate()
-	return shown
+	button:SetAlpha(matches and 1 or DIM_ALPHA)
 end
 
--- Blizzard anchors the list to the bottom inset when a rank-up button (Journeyman, Expert...) is shown
--- above it, and to the main inset otherwise.
-local function PlaceSearchBox()
+-- Red search text when no skill in the trainer's list matches.
+local function UpdateTextColor(words)
+	local found = not words
+	if words then
+		for skillIndex = 1, GetNumTrainerServices() do
+			if ServiceMatches(skillIndex, words) then
+				found = true
+				break
+			end
+		end
+	end
+	if found then
+		box:SetTextColor(HIGHLIGHT_FONT_COLOR:GetRGB())
+	else
+		box:SetTextColor(unpack(NO_MATCH_COLOR))
+	end
+end
+
+-- Re-dims the rows on screen. Rows scrolled into view later are dimmed by the init hooks below.
+local function OnSearchChanged()
+	local words = GetSearchWords()
 	local frame = ClassTrainerFrame
-	local hasStepButton = frame.bottomInset:IsShown()
-	local host = hasStepButton and frame.bottomInset or frame.Inset
-	local listHeight = CLASS_TRAINER_SCROLL_HEIGHT
-	if hasStepButton then
-		listHeight = CLASS_TRAINER_SCROLL_HEIGHT - CLASS_TRAINER_SKILL_HEIGHT - 5
+
+	for _, button in frame.ScrollBox:EnumerateFrames() do
+		local elementData = button.GetElementData and button:GetElementData()
+		local data = DataOf(elementData)
+		if data and data.categoryInfo then
+			DimCategory(button, elementData, words)
+		else
+			DimService(button, elementData, words)
+		end
 	end
 
-	frame.ScrollBox:ClearAllPoints()
-	frame.ScrollBox:SetPoint("TOPLEFT", host, "TOPLEFT", 5, LIST_TOP - STRIP_HEIGHT)
-	frame.ScrollBox:SetHeight(listHeight - STRIP_HEIGHT)
+	-- The rank-up button (Journeyman, Expert...) above a profession list.
+	local stepButton = frame.skillStepButton
+	if stepButton and stepButton:IsShown() then
+		local stepIndex = GetTrainerServiceStepIndex()
+		DimService(stepButton, stepIndex and { skillIndex = stepIndex }, words)
+	end
 
+	if frame:IsShown() then
+		UpdateTextColor(words)
+	end
+end
+
+-- The box goes in the strip above the list, left of the filter button. Profession trainers show their
+-- rank bar there, so at those it goes in the bottom bar, between the money and the Train button.
+local function PlaceSearchBox()
+	local frame = ClassTrainerFrame
 	box:ClearAllPoints()
-	box:SetPoint("TOPLEFT", host, "TOPLEFT", 12, LIST_TOP)
-	box:SetPoint("TOPRIGHT", host, "TOPRIGHT", -8, LIST_TOP)
+	if ClassTrainerStatusBar and ClassTrainerStatusBar:IsShown() then
+		box:SetPoint("BOTTOMLEFT", ClassTrainerFrameMoneyBg, "BOTTOMRIGHT", 8, 10)
+		box:SetPoint("BOTTOMRIGHT", ClassTrainerTrainButton, "BOTTOMLEFT", -8, 1)
+	else
+		box:SetPoint("TOPLEFT", frame, "TOPLEFT", 70, -36)
+		box:SetPoint("TOPRIGHT", frame.FilterDropdown, "TOPLEFT", -10, -1)
+	end
 end
 
 local function OnTrainerUpdate()
 	PlaceSearchBox()
-
-	local words = GetSearchWords()
-	if words then
-		emptyText:SetShown(FilterList(words) == 0)
-	else
-		emptyText:Hide()
-	end
-end
-
-local function ScrollToSelection()
-	local selected = ClassTrainerFrame.selectedService
-	if not selected or selected == 0 then
-		return
-	end
-
-	ClassTrainerFrame.ScrollBox:ScrollToElementDataByPredicate(function(elementData)
-		elementData = elementData and (elementData.data or elementData)
-		return elementData and elementData.displayIndex == selected
-	end, ScrollBoxConstants.AlignNearest)
-end
-
--- After the search changes, keep the selected skill if it's still listed. Otherwise select the first
--- listed skill you can train, so the Train button never acts on a hidden row.
-local function UpdateSelection()
-	local frame = ClassTrainerFrame
-	local dataProvider = frame.ScrollBox:GetDataProvider()
-	if not dataProvider then
-		return
-	end
-
-	local selected = frame.selectedService
-	if selected == 0 then
-		return -- the rank-up button above the list is always shown
-	end
-
-	if not GetSearchWords() then
-		if selected then
-			ScrollToSelection()
-		else
-			ClassTrainer_SelectNearestLearnableSkill()
-		end
-		return
-	end
-
-	if selected and dataProvider:ContainsByPredicate(function(node)
-		return node.data.displayIndex == selected
-	end, TreeDataProviderConstants.IncludeCollapsed) then
-		ScrollToSelection()
-		return
-	end
-
-	for _, node in dataProvider:EnumerateEntireRange() do
-		local data = node.data
-		if data.skillIndex and Readable((select(2, GetTrainerServiceInfo(data.skillIndex)))) == "available" then
-			ClassTrainer_SetSelection(data.displayIndex)
-			ScrollToSelection()
-			return
-		end
-	end
-
-	if selected then
-		ClassTrainer_SetSelection(nil)
-		ClassTrainerFrame_SetTrainButtonEnabled(false)
-	end
-end
-
-local function OnSearchChanged()
-	if not ClassTrainerFrame:IsShown() then
-		return
-	end
-
-	local retainScrollPosition = false
-	ClassTrainerFrame_Update(retainScrollPosition) -- OnTrainerUpdate filters inside this call
-	UpdateSelection()
+	UpdateTextColor(GetSearchWords())
 end
 
 local function Setup()
@@ -211,16 +164,15 @@ local function Setup()
 		self:SetText("")
 	end)
 
-	emptyText = box:CreateFontString(nil, "OVERLAY", "GameFontDisable")
-	emptyText:SetPoint("TOP", ClassTrainerFrame.ScrollBox, "TOP", 0, -24)
-	emptyText:SetText("No matching skills")
-	emptyText:Hide()
-
 	hooksecurefunc("ClassTrainerFrame_Update", OnTrainerUpdate)
+	hooksecurefunc("ClassTrainerFrame_InitServiceButton", function(button, elementData)
+		DimService(button, elementData, GetSearchWords())
+	end)
+	hooksecurefunc("ClassTrainerFrame_InitCategoryButton", function(button, node)
+		DimCategory(button, node, GetSearchWords())
+	end)
 
-	if ClassTrainerFrame:IsShown() then
-		OnTrainerUpdate()
-	end
+	PlaceSearchBox()
 end
 
 EventUtil.ContinueOnAddOnLoaded("Blizzard_TrainerUI", Setup)
